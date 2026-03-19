@@ -58,6 +58,9 @@ use thiserror::Error;
 use tracing::info;
 use tracing::warn;
 
+use crate::proxy::CODEX_PROXY_ENV_VAR;
+use crate::proxy::apply_explicit_proxy_override;
+
 pub const CODEX_CA_CERT_ENV: &str = "CODEX_CA_CERTIFICATE";
 pub const SSL_CERT_FILE_ENV: &str = "SSL_CERT_FILE";
 const CA_CERT_HINT: &str = "If you set CODEX_CA_CERTIFICATE or SSL_CERT_FILE, ensure it points to a PEM file containing one or more CERTIFICATE blocks, or unset it to use system roots.";
@@ -129,6 +132,15 @@ pub enum BuildCustomCaTransportError {
     #[error("Failed to build HTTP client while using system root certificates: {0}")]
     BuildClientWithSystemRoots(#[source] reqwest::Error),
 
+    /// The explicit Codex proxy URL was malformed.
+    #[error("Failed to configure proxy from {source_env}: {value}: {source}")]
+    InvalidProxyUrl {
+        source_env: &'static str,
+        value: String,
+        #[source]
+        source: reqwest::Error,
+    },
+
     /// One parsed certificate block could not be registered with the websocket TLS root store.
     #[error(
         "Failed to register certificate #{certificate_index} from {} selected by {} in rustls root store: {source}. {hint}",
@@ -152,7 +164,8 @@ impl From<BuildCustomCaTransportError> for io::Error {
             }
             BuildCustomCaTransportError::InvalidCaFile { .. }
             | BuildCustomCaTransportError::RegisterCertificate { .. }
-            | BuildCustomCaTransportError::RegisterRustlsCertificate { .. } => {
+            | BuildCustomCaTransportError::RegisterRustlsCertificate { .. }
+            | BuildCustomCaTransportError::InvalidProxyUrl { .. } => {
                 io::Error::new(io::ErrorKind::InvalidData, error)
             }
             BuildCustomCaTransportError::BuildClientWithCustomCa { .. }
@@ -179,7 +192,7 @@ impl From<BuildCustomCaTransportError> for io::Error {
 pub fn build_reqwest_client_with_custom_ca(
     builder: reqwest::ClientBuilder,
 ) -> Result<reqwest::Client, BuildCustomCaTransportError> {
-    build_reqwest_client_with_env(&ProcessEnv, builder)
+    build_reqwest_client_with_env(&ProcessEnv, builder, /*enable_explicit_proxy*/ true)
 }
 
 /// Builds a rustls client config when a Codex custom CA bundle is configured.
@@ -209,7 +222,11 @@ pub fn maybe_build_rustls_client_config_with_custom_ca()
 pub fn build_reqwest_client_for_subprocess_tests(
     builder: reqwest::ClientBuilder,
 ) -> Result<reqwest::Client, BuildCustomCaTransportError> {
-    build_reqwest_client_with_env(&ProcessEnv, builder.no_proxy())
+    build_reqwest_client_with_env(
+        &ProcessEnv,
+        builder.no_proxy(),
+        /*enable_explicit_proxy*/ false,
+    )
 }
 
 fn maybe_build_rustls_client_config_with_env(
@@ -270,7 +287,18 @@ fn maybe_build_rustls_client_config_with_env(
 fn build_reqwest_client_with_env(
     env_source: &dyn EnvSource,
     mut builder: reqwest::ClientBuilder,
+    enable_explicit_proxy: bool,
 ) -> Result<reqwest::Client, BuildCustomCaTransportError> {
+    if enable_explicit_proxy {
+        builder = apply_explicit_proxy_override(builder).map_err(|error| {
+            BuildCustomCaTransportError::InvalidProxyUrl {
+                source_env: CODEX_PROXY_ENV_VAR,
+                value: error.value,
+                source: error.source,
+            }
+        })?;
+    }
+
     if let Some(bundle) = env_source.configured_ca_bundle() {
         let certificates = bundle.load_certificates()?;
 

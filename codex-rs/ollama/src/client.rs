@@ -5,6 +5,7 @@ use semver::Version;
 use serde_json::Value as JsonValue;
 use std::collections::VecDeque;
 use std::io;
+use std::net::IpAddr;
 
 use crate::parser::pull_events_from_value;
 use crate::pull::PullEvent;
@@ -61,10 +62,11 @@ impl OllamaClient {
             .expect("oss provider must have a base_url");
         let uses_openai_compat = is_openai_compatible_base_url(base_url);
         let host_root = base_url_to_host_root(base_url);
-        let client = reqwest::Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(5))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        let mut builder = reqwest::Client::builder().connect_timeout(std::time::Duration::from_secs(5));
+        if should_bypass_proxy(&host_root) {
+            builder = builder.no_proxy();
+        }
+        let client = builder.build().unwrap_or_else(|_| reqwest::Client::new());
         let client = Self {
             client,
             host_root,
@@ -245,16 +247,30 @@ impl OllamaClient {
     /// Low-level constructor given a raw host root, e.g. "http://localhost:11434".
     #[cfg(test)]
     fn from_host_root(host_root: impl Into<String>) -> Self {
-        let client = reqwest::Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(5))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        let host_root = host_root.into();
+        let mut builder = reqwest::Client::builder().connect_timeout(std::time::Duration::from_secs(5));
+        if should_bypass_proxy(&host_root) {
+            builder = builder.no_proxy();
+        }
+        let client = builder.build().unwrap_or_else(|_| reqwest::Client::new());
         Self {
             client,
-            host_root: host_root.into(),
+            host_root,
             uses_openai_compat: false,
         }
     }
+}
+
+fn should_bypass_proxy(host_root: &str) -> bool {
+    reqwest::Url::parse(host_root)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_string))
+        .is_some_and(|host| {
+            host.eq_ignore_ascii_case("localhost")
+                || host
+                    .parse::<IpAddr>()
+                    .is_ok_and(|address| address.is_loopback())
+        })
 }
 
 #[cfg(test)]

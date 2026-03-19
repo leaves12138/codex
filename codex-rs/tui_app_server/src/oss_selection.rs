@@ -360,6 +360,7 @@ async fn check_ollama_status() -> ProviderStatus {
 
 async fn check_port_status(port: u16) -> io::Result<bool> {
     let client = reqwest::Client::builder()
+        .no_proxy()
         .timeout(Duration::from_secs(2))
         .build()
         .map_err(io::Error::other)?;

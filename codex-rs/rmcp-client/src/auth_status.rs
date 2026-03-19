@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use anyhow::Error;
 use anyhow::Result;
+use codex_client::apply_explicit_proxy_override;
 use codex_protocol::protocol::McpAuthStatus;
 use reqwest::Client;
 use reqwest::StatusCode;
@@ -86,7 +87,8 @@ async fn discover_streamable_http_oauth_with_headers(
 
     // Use no_proxy to avoid a bug in the system-configuration crate that
     // can result in a panic. See #8912.
-    let builder = Client::builder().timeout(DISCOVERY_TIMEOUT).no_proxy();
+    let builder = apply_explicit_proxy_override(Client::builder().timeout(DISCOVERY_TIMEOUT).no_proxy())
+        .map_err(Error::from)?;
     let client = apply_default_headers(builder, default_headers).build()?;
 
     let mut last_error: Option<Error> = None;

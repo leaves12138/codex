@@ -52,6 +52,17 @@ use codex_core::features::Stage;
 use codex_core::features::is_known_feature_key;
 use codex_core::terminal::TerminalName;
 
+const CODEX_PROXY_ENV_VAR: &str = "CODEX_PROXY";
+const CLI_PROXY_ENV_KEYS: &[&str] = &[
+    "ALL_PROXY",
+    "all_proxy",
+    "HTTP_PROXY",
+    "http_proxy",
+    "HTTPS_PROXY",
+    "https_proxy",
+    CODEX_PROXY_ENV_VAR,
+];
+
 /// Codex CLI
 ///
 /// If no subcommand is specified, options will be forwarded to the interactive CLI.
@@ -73,6 +84,11 @@ struct MultitoolCli {
 
     #[clap(flatten)]
     pub feature_toggles: FeatureToggles,
+
+    /// Route Codex network traffic through the specified proxy URL.
+    /// Accepts HTTP(S) proxies and SOCKS5 proxies; `sock5://` is accepted as an alias.
+    #[arg(long = "proxy", global = true, value_name = "URL")]
+    proxy: Option<String>,
 
     #[clap(flatten)]
     remote: InteractiveRemoteOptions,
@@ -580,6 +596,39 @@ fn stage_str(stage: codex_core::features::Stage) -> &'static str {
     }
 }
 
+fn configure_process_proxy(proxy_url: &str) -> anyhow::Result<()> {
+    let normalized = normalize_cli_proxy_url(proxy_url)?;
+    for key in CLI_PROXY_ENV_KEYS {
+        // SAFETY: CLI startup runs before we spawn worker threads or build HTTP clients.
+        unsafe { std::env::set_var(key, &normalized) };
+    }
+    Ok(())
+}
+
+fn normalize_cli_proxy_url(proxy_url: &str) -> anyhow::Result<String> {
+    let trimmed = proxy_url.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("--proxy requires a non-empty URL");
+    }
+
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        anyhow::bail!("invalid --proxy value `{trimmed}`: expected scheme://host");
+    };
+    if scheme.is_empty() || rest.is_empty() {
+        anyhow::bail!("invalid --proxy value `{trimmed}`: expected scheme://host");
+    }
+
+    let normalized_scheme = if scheme.eq_ignore_ascii_case("sock5") {
+        "socks5"
+    } else if scheme.eq_ignore_ascii_case("sock5h") {
+        "socks5h"
+    } else {
+        scheme
+    };
+
+    Ok(format!("{normalized_scheme}://{rest}"))
+}
+
 fn main() -> anyhow::Result<()> {
     arg0_dispatch_or_else(|arg0_paths: Arg0DispatchPaths| async move {
         cli_main(arg0_paths).await?;
@@ -591,10 +640,15 @@ async fn cli_main(arg0_paths: Arg0DispatchPaths) -> anyhow::Result<()> {
     let MultitoolCli {
         config_overrides: mut root_config_overrides,
         feature_toggles,
+        proxy,
         remote,
         mut interactive,
         subcommand,
     } = MultitoolCli::parse();
+
+    if let Some(proxy_url) = proxy.as_deref() {
+        configure_process_proxy(proxy_url)?;
+    }
 
     // Fold --enable/--disable into config overrides so they flow to all subcommands.
     let toggle_overrides = feature_toggles.to_overrides()?;
@@ -1285,6 +1339,7 @@ mod tests {
             config_overrides: root_overrides,
             subcommand,
             feature_toggles: _,
+            proxy: _,
             remote: _,
         } = cli;
 
@@ -1316,6 +1371,7 @@ mod tests {
             config_overrides: root_overrides,
             subcommand,
             feature_toggles: _,
+            proxy: _,
             remote: _,
         } = cli;
 
@@ -1642,6 +1698,25 @@ mod tests {
             panic!("expected resume subcommand");
         };
         assert_eq!(remote.remote.as_deref(), Some("ws://127.0.0.1:4500"));
+    }
+
+    #[test]
+    fn proxy_flag_parses_for_exec_subcommand() {
+        let cli = MultitoolCli::try_parse_from(["codex", "exec", "--proxy", "sock5://127.0.0.1:1080"])
+            .expect("parse");
+        assert_eq!(cli.proxy.as_deref(), Some("sock5://127.0.0.1:1080"));
+    }
+
+    #[test]
+    fn normalize_cli_proxy_url_accepts_sock5_alias() {
+        assert_eq!(
+            normalize_cli_proxy_url("sock5://127.0.0.1:1080").expect("normalize"),
+            "socks5://127.0.0.1:1080"
+        );
+        assert_eq!(
+            normalize_cli_proxy_url("sock5h://127.0.0.1:1080").expect("normalize"),
+            "socks5h://127.0.0.1:1080"
+        );
     }
 
     #[test]

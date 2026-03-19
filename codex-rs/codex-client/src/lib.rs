@@ -1,6 +1,7 @@
 mod custom_ca;
 mod default_client;
 mod error;
+mod proxy;
 mod request;
 mod retry;
 mod sse;
@@ -21,6 +22,10 @@ pub use crate::default_client::CodexHttpClient;
 pub use crate::default_client::CodexRequestBuilder;
 pub use crate::error::StreamError;
 pub use crate::error::TransportError;
+pub use crate::proxy::CODEX_PROXY_ENV_VAR;
+pub use crate::proxy::InvalidExplicitProxyUrl;
+pub use crate::proxy::apply_explicit_proxy_override;
+pub use crate::proxy::normalize_proxy_url;
 pub use crate::request::Request;
 pub use crate::request::RequestCompression;
 pub use crate::request::Response;

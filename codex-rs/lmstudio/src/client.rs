@@ -1,6 +1,7 @@
 use codex_core::LMSTUDIO_OSS_PROVIDER_ID;
 use codex_core::config::Config;
 use std::io;
+use std::net::IpAddr;
 use std::path::Path;
 
 #[derive(Clone)]
@@ -29,10 +30,11 @@ impl LMStudioClient {
             )
         })?;
 
-        let client = reqwest::Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(5))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        let mut builder = reqwest::Client::builder().connect_timeout(std::time::Duration::from_secs(5));
+        if should_bypass_proxy(base_url) {
+            builder = builder.no_proxy();
+        }
+        let client = builder.build().unwrap_or_else(|_| reqwest::Client::new());
 
         let client = LMStudioClient {
             client,
@@ -192,15 +194,29 @@ impl LMStudioClient {
     /// Low-level constructor given a raw host root, e.g. "http://localhost:1234".
     #[cfg(test)]
     fn from_host_root(host_root: impl Into<String>) -> Self {
-        let client = reqwest::Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(5))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        let host_root = host_root.into();
+        let mut builder = reqwest::Client::builder().connect_timeout(std::time::Duration::from_secs(5));
+        if should_bypass_proxy(&host_root) {
+            builder = builder.no_proxy();
+        }
+        let client = builder.build().unwrap_or_else(|_| reqwest::Client::new());
         Self {
             client,
-            base_url: host_root.into(),
+            base_url: host_root,
         }
     }
+}
+
+fn should_bypass_proxy(base_url: &str) -> bool {
+    reqwest::Url::parse(base_url)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_string))
+        .is_some_and(|host| {
+            host.eq_ignore_ascii_case("localhost")
+                || host
+                    .parse::<IpAddr>()
+                    .is_ok_and(|address| address.is_loopback())
+        })
 }
 
 #[cfg(test)]

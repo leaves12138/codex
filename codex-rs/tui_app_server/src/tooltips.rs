@@ -121,6 +121,8 @@ pub(crate) mod announcement {
     use crate::version::CODEX_CLI_VERSION;
     use chrono::NaiveDate;
     use chrono::Utc;
+    use codex_client::CODEX_PROXY_ENV_VAR;
+    use codex_client::normalize_proxy_url;
     use regex_lite::Regex;
     use serde::Deserialize;
     use std::sync::OnceLock;
@@ -175,10 +177,14 @@ pub(crate) mod announcement {
 
     fn blocking_init_announcement_tip() -> Option<String> {
         // Avoid system proxy detection to prevent macOS system-configuration panics (#8912).
-        let client = reqwest::blocking::Client::builder()
-            .no_proxy()
-            .build()
-            .ok()?;
+        let mut builder = reqwest::blocking::Client::builder().no_proxy();
+        if let Ok(proxy_url) = std::env::var(CODEX_PROXY_ENV_VAR) {
+            let proxy = reqwest::Proxy::all(normalize_proxy_url(&proxy_url))
+                .ok()?
+                .no_proxy(reqwest::NoProxy::from_env());
+            builder = builder.proxy(proxy);
+        }
+        let client = builder.build().ok()?;
         let response = client
             .get(ANNOUNCEMENT_TIP_URL)
             .timeout(Duration::from_millis(2000))
