@@ -391,3 +391,181 @@ impl Stream for ResponseStream {
         self.rx_event.poll_recv(cx)
     }
 }
+
+// ---------------------------------------------------------------------------
+// Chat Completions wire-format types
+// ---------------------------------------------------------------------------
+
+/// A single message in the Chat Completions `messages` array.
+#[derive(Debug, Clone, Serialize)]
+pub struct ChatMessage {
+    pub role: String,
+    pub content: ChatMessageContent,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<ChatToolCall>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+}
+
+/// Content can be a plain string or an array of content parts.
+#[derive(Debug, Clone, Serialize)]
+#[serde(untagged)]
+pub enum ChatMessageContent {
+    Text(String),
+    Null,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ChatToolCall {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub call_type: String,
+    pub function: ChatToolCallFunction,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ChatToolCallFunction {
+    pub name: String,
+    pub arguments: String,
+}
+
+/// A tool definition in Chat Completions format.
+#[derive(Debug, Clone, Serialize)]
+pub struct ChatToolDef {
+    #[serde(rename = "type")]
+    pub tool_type: String,
+    pub function: ChatToolDefFunction,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ChatToolDefFunction {
+    pub name: String,
+    pub description: String,
+    pub parameters: Value,
+}
+
+/// The request body for `/v1/chat/completions`.
+#[derive(Debug, Clone, Serialize)]
+pub struct ChatCompletionsRequest {
+    pub model: String,
+    pub messages: Vec<ChatMessage>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<ChatToolDef>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_choice: Option<String>,
+    pub stream: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stream_options: Option<ChatStreamOptions>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ChatStreamOptions {
+    pub include_usage: bool,
+}
+
+/// Convert `ResponseItem` conversation history + system instructions into Chat
+/// Completions `messages`.
+pub fn build_chat_messages(
+    instructions: &str,
+    input: &[ResponseItem],
+) -> Vec<ChatMessage> {
+    let mut messages = Vec::new();
+
+    // System message from instructions.
+    if !instructions.is_empty() {
+        messages.push(ChatMessage {
+            role: "system".into(),
+            content: ChatMessageContent::Text(instructions.into()),
+            tool_calls: None,
+            tool_call_id: None,
+        });
+    }
+
+    for item in input {
+        match item {
+            ResponseItem::Message { role, content, .. } => {
+                let text = content
+                    .iter()
+                    .filter_map(|c| match c {
+                        codex_protocol::models::ContentItem::InputText { text: t }
+                        | codex_protocol::models::ContentItem::OutputText { text: t } => {
+                            Some(t.as_str())
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("");
+                messages.push(ChatMessage {
+                    role: role.clone(),
+                    content: ChatMessageContent::Text(text),
+                    tool_calls: None,
+                    tool_call_id: None,
+                });
+            }
+            ResponseItem::FunctionCall {
+                name,
+                arguments,
+                call_id,
+                ..
+            } => {
+                messages.push(ChatMessage {
+                    role: "assistant".into(),
+                    content: ChatMessageContent::Null,
+                    tool_calls: Some(vec![ChatToolCall {
+                        id: call_id.clone(),
+                        call_type: "function".into(),
+                        function: ChatToolCallFunction {
+                            name: name.clone(),
+                            arguments: arguments.clone(),
+                        },
+                    }]),
+                    tool_call_id: None,
+                });
+            }
+            ResponseItem::FunctionCallOutput { call_id, output } => {
+                messages.push(ChatMessage {
+                    role: "tool".into(),
+                    content: ChatMessageContent::Text(output.to_string()),
+                    tool_calls: None,
+                    tool_call_id: Some(call_id.clone()),
+                });
+            }
+            // Skip items that have no Chat Completions equivalent.
+            _ => {}
+        }
+    }
+
+    messages
+}
+
+/// Convert `ToolSpec` list to Chat Completions tool definitions.
+/// Only function-type tools are supported; others are silently skipped.
+pub fn build_chat_tools(tools_json: &[Value]) -> Vec<ChatToolDef> {
+    tools_json
+        .iter()
+        .filter_map(|tool| {
+            let obj = tool.as_object()?;
+            if obj.get("type")?.as_str()? != "function" {
+                return None;
+            }
+            let name = obj.get("name")?.as_str()?.to_string();
+            let description = obj
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let parameters = obj
+                .get("parameters")
+                .cloned()
+                .unwrap_or(Value::Object(Default::default()));
+            Some(ChatToolDef {
+                tool_type: "function".into(),
+                function: ChatToolDefFunction {
+                    name,
+                    description,
+                    parameters,
+                },
+            })
+        })
+        .collect()
+}

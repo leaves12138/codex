@@ -111,16 +111,16 @@ supports_standalone_web_search = true
 }
 
 #[test]
-fn test_deserialize_chat_wire_api_shows_helpful_error() {
+fn test_deserialize_chat_wire_api_is_accepted() {
     let provider_toml = r#"
-name = "OpenAI using Chat Completions"
-base_url = "https://api.openai.com/v1"
-env_key = "OPENAI_API_KEY"
+name = "Chat provider"
+base_url = "https://api.example.com/v1"
+env_key = "API_KEY"
 wire_api = "chat"
         "#;
 
-    let err = toml::from_str::<ModelProviderInfo>(provider_toml).unwrap_err();
-    assert!(err.to_string().contains(CHAT_WIRE_API_REMOVED_ERROR));
+    let provider: ModelProviderInfo = toml::from_str(provider_toml).unwrap();
+    assert_eq!(provider.wire_api, WireApi::Chat);
 }
 
 #[test]
@@ -502,4 +502,43 @@ refresh_interval_ms = 0
     let auth = provider.auth.expect("auth config should deserialize");
     assert_eq!(auth.refresh_interval_ms, 0);
     assert_eq!(auth.refresh_interval(), None);
+}
+
+#[test]
+fn test_create_anthropic_provider() {
+    let provider = ModelProviderInfo::create_anthropic_provider();
+    assert_eq!(provider.name, "Anthropic");
+    assert_eq!(
+        provider.base_url.as_deref(),
+        Some("https://api.anthropic.com/v1")
+    );
+    assert_eq!(provider.env_key.as_deref(), Some("ANTHROPIC_API_KEY"));
+    assert!(!provider.requires_openai_auth);
+    assert!(!provider.supports_websockets);
+}
+
+#[test]
+fn test_create_qwen_provider() {
+    let provider = ModelProviderInfo::create_qwen_provider();
+    assert_eq!(provider.name, "Qwen");
+    assert_eq!(
+        provider.base_url.as_deref(),
+        Some("https://dashscope-intl.aliyuncs.com/api/v2/apps/protocols/compatible-mode/v1")
+    );
+    assert_eq!(provider.env_key.as_deref(), Some("DASHSCOPE_API_KEY"));
+    assert!(!provider.requires_openai_auth);
+    assert!(!provider.supports_websockets);
+}
+
+#[test]
+fn test_built_in_providers_include_anthropic_and_qwen() {
+    let providers = built_in_model_providers(None);
+    assert!(providers.contains_key("anthropic"));
+    assert!(providers.contains_key("qwen"));
+
+    let anthropic = &providers["anthropic"];
+    assert_eq!(anthropic.name, "Anthropic");
+
+    let qwen = &providers["qwen"];
+    assert_eq!(qwen.name, "Qwen");
 }

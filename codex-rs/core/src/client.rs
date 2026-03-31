@@ -63,6 +63,12 @@ use codex_api::auth_header_telemetry;
 use codex_api::build_session_headers;
 use codex_api::create_text_param_for_request;
 use codex_api::response_create_client_metadata;
+use codex_api::ChatCompletionsClient as ApiChatCompletionsClient;
+use codex_api::ChatCompletionsOptions as ApiChatCompletionsOptions;
+use codex_api::ChatCompletionsRequest;
+use codex_api::ChatStreamOptions;
+use codex_api::build_chat_messages;
+use codex_api::build_chat_tools;
 use codex_http_client::ClientRouteClass;
 use codex_http_client::HttpClientFactory;
 use codex_login::AuthManager;
@@ -1560,6 +1566,111 @@ impl ModelClientSession {
         }
     }
 
+    /// Streams a turn via the Chat Completions API (`/v1/chat/completions`).
+    ///
+    /// This converts the Responses-API-shaped prompt into Chat Completions
+    /// messages and tools, sends the request, and parses the delta-style SSE
+    /// stream back into the common `ResponseEvent` type.
+    #[instrument(
+        name = "model_client.stream_chat_completions",
+        level = "info",
+        skip_all,
+        fields(
+            model = %model_info.slug,
+            wire_api = "chat",
+            transport = "chat_http",
+            http.method = "POST",
+            api.path = "chat/completions"
+        )
+    )]
+    async fn stream_chat_completions_api(
+        &self,
+        prompt: &Prompt,
+        model_info: &ModelInfo,
+        session_telemetry: &SessionTelemetry,
+        turn_metadata_header: Option<&str>,
+    ) -> Result<ResponseStream> {
+        let auth_manager = self.client.state.auth_manager.clone();
+        let mut auth_recovery = auth_manager
+            .as_ref()
+            .map(super::auth::AuthManager::unauthorized_recovery);
+        let mut pending_retry = PendingUnauthorizedRetry::default();
+        loop {
+            let client_setup = self.client.current_client_setup().await?;
+            let transport = ReqwestTransport::new(build_reqwest_client());
+            let request_auth_context = AuthRequestTelemetryContext::new(
+                client_setup.auth.as_ref().map(CodexAuth::auth_mode),
+                &client_setup.api_auth,
+                pending_retry,
+            );
+            let (request_telemetry, sse_telemetry) = Self::build_streaming_telemetry(
+                session_telemetry,
+                request_auth_context,
+                RequestRouteTelemetry::for_endpoint("chat/completions"),
+                self.client.state.auth_env_telemetry.clone(),
+            );
+
+            let instructions = &prompt.base_instructions.text;
+            let input = prompt.get_formatted_input();
+            let tools_json = create_tools_json_for_responses_api(&prompt.tools)?;
+            let chat_tools = build_chat_tools(&tools_json);
+            let messages = build_chat_messages(instructions, &input);
+
+            let request = ChatCompletionsRequest {
+                model: model_info.slug.clone(),
+                messages,
+                tools: chat_tools,
+                tool_choice: Some("auto".into()),
+                stream: true,
+                stream_options: Some(ChatStreamOptions {
+                    include_usage: true,
+                }),
+            };
+
+            let options = ApiChatCompletionsOptions {
+                conversation_id: Some(self.client.state.conversation_id.to_string()),
+                extra_headers: if let Some(header) = turn_metadata_header {
+                    let mut h = ApiHeaderMap::new();
+                    if let Ok(v) = HeaderValue::from_str(header) {
+                        h.insert("x-codex-turn-metadata", v);
+                    }
+                    h
+                } else {
+                    ApiHeaderMap::new()
+                },
+            };
+
+            let client = ApiChatCompletionsClient::new(
+                transport,
+                client_setup.api_provider,
+                client_setup.api_auth,
+            )
+            .with_telemetry(Some(request_telemetry), Some(sse_telemetry));
+            let stream_result = client.stream_request(request, options).await;
+
+            match stream_result {
+                Ok(stream) => {
+                    let (stream, _) = map_response_stream(stream, session_telemetry.clone());
+                    return Ok(stream);
+                }
+                Err(ApiError::Transport(
+                    unauthorized_transport @ TransportError::Http { status, .. },
+                )) if status == StatusCode::UNAUTHORIZED => {
+                    pending_retry = PendingUnauthorizedRetry::from_recovery(
+                        handle_unauthorized(
+                            unauthorized_transport,
+                            &mut auth_recovery,
+                            session_telemetry,
+                        )
+                        .await?,
+                    );
+                    continue;
+                }
+                Err(err) => return Err(map_api_error(err)),
+            }
+        }
+    }
+
     /// Streams a turn via the Responses API over WebSocket transport.
     #[allow(clippy::too_many_arguments)]
     #[instrument(
@@ -1900,6 +2011,15 @@ impl ModelClientSession {
                     service_tier,
                     responses_metadata,
                     inference_trace,
+                )
+                .await
+            }
+            WireApi::Chat => {
+                self.stream_chat_completions_api(
+                    prompt,
+                    model_info,
+                    session_telemetry,
+                    turn_metadata_header,
                 )
                 .await
             }

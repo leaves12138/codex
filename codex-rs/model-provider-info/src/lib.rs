@@ -46,9 +46,12 @@ pub const AMAZON_BEDROCK_DEFAULT_BASE_URL: &str =
     "https://bedrock-mantle.us-east-1.api.aws/openai/v1";
 const AMAZON_BEDROCK_MANTLE_CLIENT_AGENT_HEADER: &str = "x-amzn-mantle-client-agent";
 const AMAZON_BEDROCK_MANTLE_CLIENT_AGENT_VALUE: &str = "codex";
-const CHAT_WIRE_API_REMOVED_ERROR: &str = "`wire_api = \"chat\"` is no longer supported.\nHow to fix: set `wire_api = \"responses\"` in your provider config.\nMore info: https://github.com/openai/codex/discussions/7782";
 pub const LEGACY_OLLAMA_CHAT_PROVIDER_ID: &str = "ollama-chat";
 pub const OLLAMA_CHAT_PROVIDER_REMOVED_ERROR: &str = "`ollama-chat` is no longer supported.\nHow to fix: replace `ollama-chat` with `ollama` in `model_provider`, `oss_provider`, or `--local-provider`.\nMore info: https://github.com/openai/codex/discussions/7782";
+const ANTHROPIC_PROVIDER_NAME: &str = "Anthropic";
+pub const ANTHROPIC_PROVIDER_ID: &str = "anthropic";
+const QWEN_PROVIDER_NAME: &str = "Qwen";
+pub const QWEN_PROVIDER_ID: &str = "qwen";
 
 /// Wire protocol that the provider speaks.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, JsonSchema)]
@@ -57,12 +60,15 @@ pub enum WireApi {
     /// The Responses API exposed by OpenAI at `/v1/responses`.
     #[default]
     Responses,
+    /// The Chat Completions API at `/v1/chat/completions`.
+    Chat,
 }
 
 impl fmt::Display for WireApi {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let value = match self {
             Self::Responses => "responses",
+            Self::Chat => "chat",
         };
         f.write_str(value)
     }
@@ -76,8 +82,11 @@ impl<'de> Deserialize<'de> for WireApi {
         let value = String::deserialize(deserializer)?;
         match value.as_str() {
             "responses" => Ok(Self::Responses),
-            "chat" => Err(serde::de::Error::custom(CHAT_WIRE_API_REMOVED_ERROR)),
-            _ => Err(serde::de::Error::unknown_variant(&value, &["responses"])),
+            "chat" => Ok(Self::Chat),
+            _ => Err(serde::de::Error::unknown_variant(
+                &value,
+                &["responses", "chat"],
+            )),
         }
     }
 }
@@ -420,6 +429,69 @@ impl ModelProviderInfo {
 
     pub fn has_command_auth(&self) -> bool {
         self.auth.is_some()
+    /// Create the built-in Anthropic provider.
+    ///
+    /// Anthropic exposes an OpenAI-compatible endpoint at
+    /// `https://api.anthropic.com/v1/` which supports the Responses API wire
+    /// format. The API key is read from `ANTHROPIC_API_KEY`.
+    pub fn create_anthropic_provider() -> ModelProviderInfo {
+        ModelProviderInfo {
+            name: ANTHROPIC_PROVIDER_NAME.into(),
+            base_url: Some("https://api.anthropic.com/v1".into()),
+            env_key: Some("ANTHROPIC_API_KEY".into()),
+            env_key_instructions: Some(
+                "Get your API key from https://console.anthropic.com/settings/keys \
+                 and set it: export ANTHROPIC_API_KEY=sk-ant-..."
+                    .into(),
+            ),
+            experimental_bearer_token: None,
+            wire_api: WireApi::Responses,
+            query_params: None,
+            http_headers: None,
+            env_http_headers: None,
+            request_max_retries: None,
+            stream_max_retries: None,
+            stream_idle_timeout_ms: None,
+            websocket_connect_timeout_ms: None,
+            requires_openai_auth: false,
+            supports_websockets: false,
+            supports_standalone_web_search: false,
+        }
+    }
+
+    /// Create the built-in Qwen (DashScope) provider.
+    ///
+    /// Alibaba Cloud's DashScope platform exposes an OpenAI-compatible
+    /// Responses API at the international endpoint. The API key is read from
+    /// `DASHSCOPE_API_KEY`. Users in mainland China can override `base_url`
+    /// to `https://dashscope.aliyuncs.com/api/v2/apps/protocols/compatible-mode/v1`
+    /// in their `config.toml`.
+    pub fn create_qwen_provider() -> ModelProviderInfo {
+        ModelProviderInfo {
+            name: QWEN_PROVIDER_NAME.into(),
+            base_url: Some(
+                "https://dashscope-intl.aliyuncs.com/api/v2/apps/protocols/compatible-mode/v1"
+                    .into(),
+            ),
+            env_key: Some("DASHSCOPE_API_KEY".into()),
+            env_key_instructions: Some(
+                "Get your API key from https://dashscope.console.aliyun.com/ \
+                 and set it: export DASHSCOPE_API_KEY=sk-..."
+                    .into(),
+            ),
+            experimental_bearer_token: None,
+            wire_api: WireApi::Responses,
+            query_params: None,
+            http_headers: None,
+            env_http_headers: None,
+            request_max_retries: None,
+            stream_max_retries: None,
+            stream_idle_timeout_ms: None,
+            websocket_connect_timeout_ms: None,
+            requires_openai_auth: false,
+            supports_websockets: false,
+            supports_standalone_web_search: false,
+        }
     }
 }
 
@@ -444,6 +516,8 @@ pub fn built_in_model_providers(
     [
         (OPENAI_PROVIDER_ID, openai_provider),
         (AMAZON_BEDROCK_PROVIDER_ID, amazon_bedrock_provider),
+        (ANTHROPIC_PROVIDER_ID, P::create_anthropic_provider()),
+        (QWEN_PROVIDER_ID, P::create_qwen_provider()),
         (
             OLLAMA_OSS_PROVIDER_ID,
             create_oss_provider(DEFAULT_OLLAMA_PORT, WireApi::Responses),
