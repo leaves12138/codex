@@ -301,6 +301,22 @@ pub struct ChatMessage {
 pub enum ChatMessageContent {
     Text(String),
     Null,
+    Parts(Vec<ChatContentPart>),
+}
+
+/// A content part in a Chat Completions message (multimodal support).
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type")]
+pub enum ChatContentPart {
+    #[serde(rename = "text")]
+    Text { text: String },
+    #[serde(rename = "image_url")]
+    ImageUrl { image_url: ChatImageUrl },
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ChatImageUrl {
+    pub url: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -372,20 +388,44 @@ pub fn build_chat_messages(
     for item in input {
         match item {
             ResponseItem::Message { role, content, .. } => {
-                let text = content
-                    .iter()
-                    .filter_map(|c| match c {
-                        codex_protocol::models::ContentItem::InputText { text: t }
-                        | codex_protocol::models::ContentItem::OutputText { text: t } => {
-                            Some(t.as_str())
-                        }
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>()
-                    .join("");
+                let has_image = content.iter().any(|c| {
+                    matches!(c, codex_protocol::models::ContentItem::InputImage { .. })
+                });
+                let msg_content = if has_image {
+                    let parts: Vec<ChatContentPart> = content
+                        .iter()
+                        .filter_map(|c| match c {
+                            codex_protocol::models::ContentItem::InputText { text: t }
+                            | codex_protocol::models::ContentItem::OutputText { text: t } => {
+                                Some(ChatContentPart::Text { text: t.clone() })
+                            }
+                            codex_protocol::models::ContentItem::InputImage { image_url } => {
+                                Some(ChatContentPart::ImageUrl {
+                                    image_url: ChatImageUrl {
+                                        url: image_url.clone(),
+                                    },
+                                })
+                            }
+                        })
+                        .collect();
+                    ChatMessageContent::Parts(parts)
+                } else {
+                    let text = content
+                        .iter()
+                        .filter_map(|c| match c {
+                            codex_protocol::models::ContentItem::InputText { text: t }
+                            | codex_protocol::models::ContentItem::OutputText { text: t } => {
+                                Some(t.as_str())
+                            }
+                            codex_protocol::models::ContentItem::InputImage { .. } => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .join("");
+                    ChatMessageContent::Text(text)
+                };
                 messages.push(ChatMessage {
                     role: role.clone(),
-                    content: ChatMessageContent::Text(text),
+                    content: msg_content,
                     tool_calls: None,
                     tool_call_id: None,
                 });
