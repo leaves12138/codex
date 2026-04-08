@@ -47,6 +47,8 @@ struct ChatChunkChoice {
 
 #[derive(Debug, Deserialize)]
 struct ChatDelta {
+    #[allow(dead_code)]
+    reasoning_content: Option<String>,
     role: Option<String>,
     content: Option<String>,
     tool_calls: Option<Vec<ChatDeltaToolCall>>,

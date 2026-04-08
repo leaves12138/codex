@@ -375,11 +375,36 @@ pub fn build_chat_messages(
 ) -> Vec<ChatMessage> {
     let mut messages = Vec::new();
 
-    // System message from instructions.
-    if !instructions.is_empty() {
+    // Collect all developer messages and merge them into the system prompt.
+    // Some providers (e.g. qwen) require system messages at the beginning
+    // and do not recognise the "developer" role.
+    let mut system_text = instructions.to_string();
+    for item in input {
+        if let ResponseItem::Message { role, content, .. } = item {
+            if role == "developer" {
+                let text: String = content
+                    .iter()
+                    .filter_map(|c| match c {
+                        codex_protocol::models::ContentItem::InputText { text: t }
+                        | codex_protocol::models::ContentItem::OutputText { text: t } => {
+                            Some(t.as_str())
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("");
+                if !text.is_empty() {
+                    system_text.push_str("\n\n");
+                    system_text.push_str(&text);
+                }
+            }
+        }
+    }
+
+    if !system_text.is_empty() {
         messages.push(ChatMessage {
             role: "system".into(),
-            content: ChatMessageContent::Text(instructions.into()),
+            content: ChatMessageContent::Text(system_text),
             tool_calls: None,
             tool_call_id: None,
         });
@@ -387,7 +412,7 @@ pub fn build_chat_messages(
 
     for item in input {
         match item {
-            ResponseItem::Message { role, content, .. } => {
+            ResponseItem::Message { role, content, .. } if role != "developer" => {
                 let has_image = content.iter().any(|c| {
                     matches!(c, codex_protocol::models::ContentItem::InputImage { .. })
                 });
