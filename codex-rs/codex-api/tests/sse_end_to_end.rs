@@ -4,6 +4,9 @@ use anyhow::Result;
 use async_trait::async_trait;
 use bytes::Bytes;
 use codex_api::AuthProvider;
+use codex_api::ChatCompletionsClient;
+use codex_api::ChatCompletionsOptions;
+use codex_api::ChatCompletionsRequest;
 use codex_api::Provider;
 use codex_api::ResponseEvent;
 use codex_api::ResponsesClient;
@@ -91,6 +94,15 @@ fn build_responses_body(events: Vec<Value>) -> String {
     body
 }
 
+fn build_chat_body(events: Vec<Value>) -> String {
+    let mut body = String::new();
+    for event in events {
+        body.push_str(&format!("data: {event}\n\n"));
+    }
+    body.push_str("data: [DONE]\n\n");
+    body
+}
+
 #[tokio::test]
 async fn responses_stream_parses_items_and_completed_end_to_end() -> Result<()> {
     let item1 = serde_json::json!({
@@ -165,6 +177,133 @@ async fn responses_stream_parses_items_and_completed_end_to_end() -> Result<()> 
         }
         other => panic!("unexpected third event: {other:?}"),
     }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn chat_stream_normalizes_empty_tool_arguments() -> Result<()> {
+    let chunk = serde_json::json!({
+        "id": "chatcmpl_1",
+        "choices": [{
+            "delta": {
+                "tool_calls": [{
+                    "index": 0,
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {
+                        "name": "update_plan",
+                        "arguments": ""
+                    }
+                }]
+            },
+            "finish_reason": "tool_calls"
+        }]
+    });
+
+    let body = build_chat_body(vec![chunk]);
+    let transport = FixtureSseTransport::new(body);
+    let client = ChatCompletionsClient::new(transport, provider("openai"), NoAuth);
+
+    let request = ChatCompletionsRequest {
+        model: "claude-test".into(),
+        messages: Vec::new(),
+        tools: Vec::new(),
+        tool_choice: Some("auto".into()),
+        stream: true,
+        stream_options: None,
+    };
+
+    let mut stream = client
+        .stream_request(request, ChatCompletionsOptions::default())
+        .await?;
+
+    let mut events = Vec::new();
+    while let Some(event) = stream.next().await {
+        events.push(event?);
+    }
+
+    let function_call = events
+        .into_iter()
+        .find_map(|event| match event {
+            ResponseEvent::OutputItemDone(ResponseItem::FunctionCall { arguments, .. }) => {
+                Some(arguments)
+            }
+            _ => None,
+        })
+        .expect("expected function call item");
+
+    assert_eq!(function_call, "{}");
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn chat_stream_accumulates_tool_arguments_without_indexes() -> Result<()> {
+    let first_chunk = serde_json::json!({
+        "id": "chatcmpl_1",
+        "choices": [{
+            "delta": {
+                "tool_calls": [{
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {
+                        "name": "shell_command"
+                    }
+                }]
+            }
+        }]
+    });
+    let second_chunk = serde_json::json!({
+        "id": "chatcmpl_1",
+        "choices": [{
+            "delta": {
+                "tool_calls": [{
+                    "function": {
+                        "arguments": "{\"cmd\":\"tail -n 20 /root/project/robot2/log/log\"}"
+                    }
+                }]
+            },
+            "finish_reason": "tool_calls"
+        }]
+    });
+
+    let body = build_chat_body(vec![first_chunk, second_chunk]);
+    let transport = FixtureSseTransport::new(body);
+    let client = ChatCompletionsClient::new(transport, provider("openai"), NoAuth);
+
+    let request = ChatCompletionsRequest {
+        model: "claude-test".into(),
+        messages: Vec::new(),
+        tools: Vec::new(),
+        tool_choice: Some("auto".into()),
+        stream: true,
+        stream_options: None,
+    };
+
+    let mut stream = client
+        .stream_request(request, ChatCompletionsOptions::default())
+        .await?;
+
+    let mut events = Vec::new();
+    while let Some(event) = stream.next().await {
+        events.push(event?);
+    }
+
+    let function_call = events
+        .into_iter()
+        .find_map(|event| match event {
+            ResponseEvent::OutputItemDone(ResponseItem::FunctionCall { arguments, .. }) => {
+                Some(arguments)
+            }
+            _ => None,
+        })
+        .expect("expected function call item");
+
+    assert_eq!(
+        function_call,
+        "{\"cmd\":\"tail -n 20 /root/project/robot2/log/log\"}"
+    );
 
     Ok(())
 }

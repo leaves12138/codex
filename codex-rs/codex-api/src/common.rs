@@ -369,10 +369,7 @@ pub struct ChatStreamOptions {
 
 /// Convert `ResponseItem` conversation history + system instructions into Chat
 /// Completions `messages`.
-pub fn build_chat_messages(
-    instructions: &str,
-    input: &[ResponseItem],
-) -> Vec<ChatMessage> {
+pub fn build_chat_messages(instructions: &str, input: &[ResponseItem]) -> Vec<ChatMessage> {
     let mut messages = Vec::new();
 
     // Collect all developer messages and merge them into the system prompt.
@@ -410,50 +407,24 @@ pub fn build_chat_messages(
         });
     }
 
+    let mut pending_assistant_message: Option<ChatMessage> = None;
+
     for item in input {
         match item {
             ResponseItem::Message { role, content, .. } if role != "developer" => {
-                let has_image = content.iter().any(|c| {
-                    matches!(c, codex_protocol::models::ContentItem::InputImage { .. })
-                });
-                let msg_content = if has_image {
-                    let parts: Vec<ChatContentPart> = content
-                        .iter()
-                        .filter_map(|c| match c {
-                            codex_protocol::models::ContentItem::InputText { text: t }
-                            | codex_protocol::models::ContentItem::OutputText { text: t } => {
-                                Some(ChatContentPart::Text { text: t.clone() })
-                            }
-                            codex_protocol::models::ContentItem::InputImage { image_url } => {
-                                Some(ChatContentPart::ImageUrl {
-                                    image_url: ChatImageUrl {
-                                        url: image_url.clone(),
-                                    },
-                                })
-                            }
-                        })
-                        .collect();
-                    ChatMessageContent::Parts(parts)
-                } else {
-                    let text = content
-                        .iter()
-                        .filter_map(|c| match c {
-                            codex_protocol::models::ContentItem::InputText { text: t }
-                            | codex_protocol::models::ContentItem::OutputText { text: t } => {
-                                Some(t.as_str())
-                            }
-                            codex_protocol::models::ContentItem::InputImage { .. } => None,
-                        })
-                        .collect::<Vec<_>>()
-                        .join("");
-                    ChatMessageContent::Text(text)
-                };
-                messages.push(ChatMessage {
+                flush_pending_assistant_message(&mut messages, &mut pending_assistant_message);
+
+                let message = ChatMessage {
                     role: role.clone(),
-                    content: msg_content,
+                    content: chat_message_content_from_items(content),
                     tool_calls: None,
                     tool_call_id: None,
-                });
+                };
+                if role == "assistant" {
+                    pending_assistant_message = Some(message);
+                } else {
+                    messages.push(message);
+                }
             }
             ResponseItem::FunctionCall {
                 name,
@@ -461,21 +432,27 @@ pub fn build_chat_messages(
                 call_id,
                 ..
             } => {
-                messages.push(ChatMessage {
+                let message = pending_assistant_message.get_or_insert_with(|| ChatMessage {
                     role: "assistant".into(),
-                    content: ChatMessageContent::Null,
-                    tool_calls: Some(vec![ChatToolCall {
+                    content: ChatMessageContent::Text(" ".to_string()),
+                    tool_calls: None,
+                    tool_call_id: None,
+                });
+                ensure_tool_call_message_content(&mut message.content);
+                message
+                    .tool_calls
+                    .get_or_insert_with(Vec::new)
+                    .push(ChatToolCall {
                         id: call_id.clone(),
                         call_type: "function".into(),
                         function: ChatToolCallFunction {
                             name: name.clone(),
                             arguments: arguments.clone(),
                         },
-                    }]),
-                    tool_call_id: None,
-                });
+                    });
             }
             ResponseItem::FunctionCallOutput { call_id, output } => {
+                flush_pending_assistant_message(&mut messages, &mut pending_assistant_message);
                 messages.push(ChatMessage {
                     role: "tool".into(),
                     content: ChatMessageContent::Text(output.to_string()),
@@ -487,8 +464,71 @@ pub fn build_chat_messages(
             _ => {}
         }
     }
+    flush_pending_assistant_message(&mut messages, &mut pending_assistant_message);
 
     messages
+}
+
+fn flush_pending_assistant_message(
+    messages: &mut Vec<ChatMessage>,
+    pending_assistant_message: &mut Option<ChatMessage>,
+) {
+    if let Some(message) = pending_assistant_message.take() {
+        messages.push(message);
+    }
+}
+
+fn chat_message_content_from_items(
+    content: &[codex_protocol::models::ContentItem],
+) -> ChatMessageContent {
+    let has_image = content
+        .iter()
+        .any(|c| matches!(c, codex_protocol::models::ContentItem::InputImage { .. }));
+    if has_image {
+        let parts: Vec<ChatContentPart> = content
+            .iter()
+            .filter_map(|c| match c {
+                codex_protocol::models::ContentItem::InputText { text: t }
+                | codex_protocol::models::ContentItem::OutputText { text: t } => {
+                    Some(ChatContentPart::Text { text: t.clone() })
+                }
+                codex_protocol::models::ContentItem::InputImage { image_url } => {
+                    Some(ChatContentPart::ImageUrl {
+                        image_url: ChatImageUrl {
+                            url: image_url.clone(),
+                        },
+                    })
+                }
+            })
+            .collect();
+        ChatMessageContent::Parts(parts)
+    } else {
+        let text = content
+            .iter()
+            .filter_map(|c| match c {
+                codex_protocol::models::ContentItem::InputText { text: t }
+                | codex_protocol::models::ContentItem::OutputText { text: t } => Some(t.as_str()),
+                codex_protocol::models::ContentItem::InputImage { .. } => None,
+            })
+            .collect::<Vec<_>>()
+            .join("");
+        ChatMessageContent::Text(text)
+    }
+}
+
+fn ensure_tool_call_message_content(content: &mut ChatMessageContent) {
+    match content {
+        ChatMessageContent::Text(text) if text.is_empty() => {
+            *text = " ".to_string();
+        }
+        ChatMessageContent::Null => {
+            *content = ChatMessageContent::Text(" ".to_string());
+        }
+        ChatMessageContent::Parts(parts) if parts.is_empty() => {
+            *content = ChatMessageContent::Text(" ".to_string());
+        }
+        ChatMessageContent::Text(_) | ChatMessageContent::Parts(_) => {}
+    }
 }
 
 /// Convert `ToolSpec` list to Chat Completions tool definitions.
@@ -521,4 +561,141 @@ pub fn build_chat_tools(tools_json: &[Value]) -> Vec<ChatToolDef> {
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use codex_protocol::models::ContentItem;
+    use codex_protocol::models::FunctionCallOutputPayload;
+    use pretty_assertions::assert_eq;
+    use serde_json::json;
+
+    #[test]
+    fn build_chat_messages_merges_assistant_text_with_tool_calls() {
+        let input = vec![
+            ResponseItem::Message {
+                id: None,
+                role: "user".to_string(),
+                content: vec![ContentItem::InputText {
+                    text: "Do you have memory?".to_string(),
+                }],
+                end_turn: None,
+                phase: None,
+            },
+            ResponseItem::Message {
+                id: None,
+                role: "assistant".to_string(),
+                content: vec![ContentItem::OutputText {
+                    text: "I will check.".to_string(),
+                }],
+                end_turn: None,
+                phase: None,
+            },
+            ResponseItem::FunctionCall {
+                id: None,
+                name: "exec_command".to_string(),
+                namespace: None,
+                arguments: "{\"cmd\":\"cat memory\"}".to_string(),
+                call_id: "call_1".to_string(),
+            },
+            ResponseItem::FunctionCallOutput {
+                call_id: "call_1".to_string(),
+                output: FunctionCallOutputPayload::from_text("memory output".to_string()),
+            },
+        ];
+
+        let messages = serde_json::to_value(build_chat_messages("system", &input)).unwrap();
+
+        assert_eq!(
+            messages,
+            json!([
+                {"role":"system","content":"system"},
+                {"role":"user","content":"Do you have memory?"},
+                {
+                    "role":"assistant",
+                    "content":"I will check.",
+                    "tool_calls":[{
+                        "id":"call_1",
+                        "type":"function",
+                        "function":{
+                            "name":"exec_command",
+                            "arguments":"{\"cmd\":\"cat memory\"}"
+                        }
+                    }]
+                },
+                {"role":"tool","content":"memory output","tool_call_id":"call_1"}
+            ])
+        );
+    }
+
+    #[test]
+    fn build_chat_messages_groups_tool_calls_without_assistant_text() {
+        let input = vec![
+            ResponseItem::Message {
+                id: None,
+                role: "user".to_string(),
+                content: vec![ContentItem::InputText {
+                    text: "Check both files.".to_string(),
+                }],
+                end_turn: None,
+                phase: None,
+            },
+            ResponseItem::FunctionCall {
+                id: None,
+                name: "exec_command".to_string(),
+                namespace: None,
+                arguments: "{\"cmd\":\"cat one\"}".to_string(),
+                call_id: "call_1".to_string(),
+            },
+            ResponseItem::FunctionCall {
+                id: None,
+                name: "exec_command".to_string(),
+                namespace: None,
+                arguments: "{\"cmd\":\"cat two\"}".to_string(),
+                call_id: "call_2".to_string(),
+            },
+            ResponseItem::FunctionCallOutput {
+                call_id: "call_1".to_string(),
+                output: FunctionCallOutputPayload::from_text("one".to_string()),
+            },
+            ResponseItem::FunctionCallOutput {
+                call_id: "call_2".to_string(),
+                output: FunctionCallOutputPayload::from_text("two".to_string()),
+            },
+        ];
+
+        let messages = serde_json::to_value(build_chat_messages("", &input)).unwrap();
+
+        assert_eq!(
+            messages,
+            json!([
+                {"role":"user","content":"Check both files."},
+                {
+                    "role":"assistant",
+                    "content":" ",
+                    "tool_calls":[
+                        {
+                            "id":"call_1",
+                            "type":"function",
+                            "function":{
+                                "name":"exec_command",
+                                "arguments":"{\"cmd\":\"cat one\"}"
+                            }
+                        },
+                        {
+                            "id":"call_2",
+                            "type":"function",
+                            "function":{
+                                "name":"exec_command",
+                                "arguments":"{\"cmd\":\"cat two\"}"
+                            }
+                        }
+                    ]
+                },
+                {"role":"tool","content":"one","tool_call_id":"call_1"},
+                {"role":"tool","content":"two","tool_call_id":"call_2"}
+            ])
+        );
+    }
 }

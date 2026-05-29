@@ -104,6 +104,7 @@ pub async fn process_chat_completions_sse(
     let mut created_sent = false;
     let mut text_item_added = false;
     let mut finished = false;
+    let mut active_tool_call_index: Option<usize> = None;
 
     loop {
         let start = Instant::now();
@@ -139,9 +140,7 @@ pub async fn process_chat_completions_sse(
                         .await;
                 } else {
                     let _ = tx_event
-                        .send(Err(ApiError::Stream(
-                            "stream closed before [DONE]".into(),
-                        )))
+                        .send(Err(ApiError::Stream("stream closed before [DONE]".into())))
                         .await;
                 }
                 return;
@@ -185,9 +184,7 @@ pub async fn process_chat_completions_sse(
                             .get("message")
                             .and_then(|v| v.as_str())
                             .unwrap_or("unknown error");
-                        let _ = tx_event
-                            .send(Err(ApiError::Stream(msg.to_string())))
-                            .await;
+                        let _ = tx_event.send(Err(ApiError::Stream(msg.to_string()))).await;
                         return;
                     }
                 }
@@ -208,9 +205,7 @@ pub async fn process_chat_completions_sse(
                 .message
                 .as_deref()
                 .unwrap_or("unknown error from provider");
-            let _ = tx_event
-                .send(Err(ApiError::Stream(msg.to_string())))
-                .await;
+            let _ = tx_event.send(Err(ApiError::Stream(msg.to_string()))).await;
             return;
         }
 
@@ -251,10 +246,15 @@ pub async fn process_chat_completions_sse(
                     // Tool call deltas.
                     if let Some(tc_deltas) = &delta.tool_calls {
                         for tc in tc_deltas {
-                            let idx = tc.index.unwrap_or(tool_calls.len());
+                            let idx = resolve_tool_call_delta_index(
+                                tc,
+                                &tool_calls,
+                                active_tool_call_index,
+                            );
                             while tool_calls.len() <= idx {
                                 tool_calls.push(ToolCallAccumulator::default());
                             }
+                            active_tool_call_index = Some(idx);
                             if let Some(id) = &tc.id {
                                 tool_calls[idx].id = id.clone();
                             }
@@ -284,6 +284,7 @@ pub async fn process_chat_completions_sse(
                         &response_id,
                     )
                     .await;
+                    active_tool_call_index = None;
                 }
             }
         }
@@ -331,13 +332,40 @@ async fn emit_accumulated(
         if tc.name.is_empty() {
             continue;
         }
+        let arguments = normalize_tool_arguments(tc.arguments);
         let item = ResponseItem::FunctionCall {
             id: None,
             name: tc.name,
             namespace: None,
-            arguments: tc.arguments,
+            arguments,
             call_id: tc.id,
         };
         let _ = tx.send(Ok(ResponseEvent::OutputItemDone(item))).await;
     }
+}
+
+fn normalize_tool_arguments(arguments: String) -> String {
+    if arguments.trim().is_empty() {
+        "{}".to_string()
+    } else {
+        arguments
+    }
+}
+
+fn resolve_tool_call_delta_index(
+    tc: &ChatDeltaToolCall,
+    tool_calls: &[ToolCallAccumulator],
+    active_tool_call_index: Option<usize>,
+) -> usize {
+    if let Some(index) = tc.index {
+        return index;
+    }
+
+    if let Some(id) = tc.id.as_deref() {
+        if let Some(index) = tool_calls.iter().position(|existing| existing.id == id) {
+            return index;
+        }
+    }
+
+    active_tool_call_index.unwrap_or(tool_calls.len())
 }
